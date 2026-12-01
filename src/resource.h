@@ -1,5 +1,7 @@
 #pragma once
 
+#define IDI_APP         1
+
 #define IDD_MAIN        100
 #define IDD_KEEP        101
 

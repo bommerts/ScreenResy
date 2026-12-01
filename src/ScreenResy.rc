@@ -3,6 +3,7 @@
 #include "version.h"
 
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+IDI_APP ICON "ScreenResy.ico"
 
 // Sizes are in dialog units, which follow the font, so Windows scales both dialogs to the
 // display they are on.

@@ -2,7 +2,7 @@
 
 Change a Windows display's resolution, refresh rate and scale, from a small window or from the command line.
 
-ScreenResy is a single 160 KB program written in C. There is nothing to install and nothing it depends on: download it and run it. It works on Windows 10 and Windows 11.
+ScreenResy is a lightweight native program written in pure C (~180 KB portable exe) with zero external runtime dependencies. Download the portable exe or run the Windows installer. Works on Windows 10 and Windows 11 (64-bit).
 
 - **One step.** Set resolution, refresh rate and scale together in one command, so a shortcut or a hotkey can switch your whole setup.
 - **Only what your display can do.** The window lists the modes and scales your display supports, and the command line refuses anything else and says why.
@@ -25,40 +25,44 @@ Put each line in a shortcut and switching is one click or one hotkey.
 
 ## Download
 
-Get `ScreenResy.exe` from the [latest release](https://github.com/bommerts/ScreenResy/releases/latest). It is portable: put it anywhere and run it.
+Get the [latest release](https://github.com/bommerts/ScreenResy/releases/latest) in either format:
+
+- **Portable (`ScreenResy.exe` or `ScreenResy-3.0.0-win-x64.zip`):** Nothing to install. Put it anywhere and run it.
+- **Installer (`ScreenResy-3.0.0-Setup.exe`):** Standard Windows setup with Start Menu shortcut, optional Desktop shortcut, optional `PATH` registration for running `ScreenResy` from any terminal, and clean uninstall.
 
 Works on Windows 10 and Windows 11 (64-bit).
 
 ## The window
 
-Start `ScreenResy.exe` with no arguments. Pick a display, a resolution, a refresh rate and a scale, then press **Apply**. The lists only show what the selected display supports.
+Start `ScreenResy.exe` with no arguments. Pick a display, a resolution, a refresh rate and a scale, then press **Apply**. The lists only show what the selected display supports, and refresh automatically if displays change while the window is open.
 
-After a resolution or refresh rate change, ScreenResy asks whether to keep it. If you don't answer within 15 seconds it puts the previous settings back, so picking a mode your monitor can't show never leaves you with a blank screen.
+After a resolution or refresh rate change, ScreenResy asks whether to keep it. If you don't answer within 15 seconds it puts the previous settings back, so picking a mode your monitor can't show never leaves you with a blank screen. Confirming saves the mode without a second screen flash.
 
 ## The command line
 
 ```
 ScreenResy [-x <width> -y <height>] [-r <hz>] [-d <percent>] [-m <display>]
-ScreenResy --list
+ScreenResy --list [-m <display>]
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `-x`, `--width <pixels>` | Horizontal resolution. Use together with `-y`. |
 | `-y`, `--height <pixels>` | Vertical resolution. Use together with `-x`. |
-| `-r`, `--refresh <hz>` | Refresh rate. Without it, Windows picks one. |
-| `-d`, `--scale <percent>` | Display scale: 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450 or 500. |
-| `-m`, `--monitor <number>` | Display to change (see `--list`). Default: the primary display. |
-| `-l`, `--list` | Show each display, its current settings and the modes it supports. |
+| `-r`, `--refresh <hz>` | Refresh rate (accepts `60` or `60Hz`). Without it, Windows picks one. |
+| `-d`, `--scale <percent>` | Display scale (accepts `125` or `125%`): 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450 or 500. |
+| `-m`, `--monitor <number>` | Display to change or list (see `--list`). Default: the primary display. |
+| `-l`, `--list` | Show each display (or one with `-m`), its current settings and the modes it supports. |
 | `-h`, `--help` | Show help. |
 | `-v`, `--version` | Show the version. |
 
-Any combination works: resolution only, scale only, or everything at once.
+Both `--option value` and `--option=value` forms work, and any combination of resolution, refresh rate and scale works:
 
 ```
 ScreenResy -x 1920 -y 1080 -d 125
-ScreenResy -x 2560 -y 1440 -r 60 -m 2
-ScreenResy -d 150
+ScreenResy --width=2560 --height=1440 --refresh=60Hz -m 2
+ScreenResy -d 150%
+ScreenResy --list -m 1
 ```
 
 Changes made from the command line are saved, so they survive a restart. Nothing is changed if the display doesn't support what you asked for; ScreenResy says why and sets an exit code a script can check:
@@ -77,6 +81,14 @@ Changes made from the command line are saved, so they survive a restart. Nothing
 - In a terminal, `ScreenResy` with no arguments opens the window and the terminal waits until you close it.
 
 ## What's new
+
+### 3.0.0
+
+- **Windows installer:** Added an Inno Setup 6 installer (`ScreenResy-3.0.0-Setup.exe`) alongside the portable `ScreenResy.exe`, with optional `PATH` registration and per-user or all-users install.
+- **Application icon:** Added a native multi-resolution icon for the exe, window, taskbar and installer.
+- **Zero-flicker mode confirmation:** Confirming "Keep changes" in the window now saves the active mode to the registry without triggering a second modeset, and CLI requests that match the current mode persist cleanly without unnecessary flicker or refresh-rate resets.
+- **Window reliability fixes:** Fixed the Apply button staying disabled after picking a mode when the previous resolution wasn't listed; added automatic refresh on `WM_DISPLAYCHANGE`; clamped the main window and centered the revert dialog inside the monitor work area so they never end up off-screen.
+- **Efficiency & CLI polish:** Eliminated heap allocations and sorting during mode validation and common CLI output; buffered `--list` output per line; added `--option=value` syntax, optional `%` and `Hz` suffixes, `--list -m <display>`, stricter numeric validation, link-time optimization (`/LTCG`), and a C unit test suite.
 
 ### 3.0
 
@@ -99,14 +111,19 @@ Changes made from the command line are saved, so they survive a restart. Nothing
 
 ## Building
 
-ScreenResy is plain C (C11) and uses only the Windows API. Building it needs [CMake](https://cmake.org/download/) and Visual Studio with the "Desktop development with C++" workload.
+ScreenResy is plain C (C11) and uses only the Windows API. Building it needs [CMake](https://cmake.org/download/) and Visual Studio with the "Desktop development with C++" workload. Building the installer also uses [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```
 cmake -S . -B build -A x64
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-The result is `build/Release/ScreenResy.exe`. Visual Studio can also open the folder directly.
+To build the portable exe, portable zip and installer together into `dist/`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+```
 
 | File | Contents |
 | --- | --- |
@@ -114,8 +131,12 @@ The result is `build/Release/ScreenResy.exe`. Visual Studio can also open the fo
 | `src/display.c` | Reads and changes resolution, refresh rate and scale. |
 | `src/commandline.c` | The command line. |
 | `src/window.c` | The window and the keep-or-revert dialog. |
-| `src/ScreenResy.rc` | Dialog layouts, version information and the manifest. |
+| `src/ScreenResy.rc` | Dialog layouts, icon, version information and the manifest. |
+| `src/ScreenResy.ico` | Multi-resolution application icon. |
 | `src/version.h` | The version number. |
+| `tests/test_screenresy.c` | Unit tests for parsing and display helpers. |
+| `installer/ScreenResy.iss` | Inno Setup 6 Windows installer script. |
+| `scripts/build-release.ps1` | Builds and packages the portable exe, zip and installer. |
 
 ## License
 

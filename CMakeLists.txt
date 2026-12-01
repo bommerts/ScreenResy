@@ -19,7 +19,29 @@ target_compile_definitions(ScreenResy PRIVATE UNICODE _UNICODE)
 target_link_libraries(ScreenResy PRIVATE user32 gdi32 shell32 comctl32)
 
 if(MSVC)
-    target_compile_options(ScreenResy PRIVATE /W4 /WX)
+    target_compile_options(ScreenResy PRIVATE
+        /W4 /WX
+        $<$<NOT:$<CONFIG:Debug>>:/Gw /Gy /GL>
+    )
     # src/ScreenResy.rc embeds src/app.manifest; the linker must not add a manifest of its own.
-    target_link_options(ScreenResy PRIVATE /MANIFEST:NO)
+    target_link_options(ScreenResy PRIVATE
+        /MANIFEST:NO
+        $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF /LTCG>
+    )
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(ScreenResyTests
+        tests/test_screenresy.c
+        src/commandline.c
+        src/display.c
+    )
+    target_include_directories(ScreenResyTests PRIVATE src)
+    target_compile_definitions(ScreenResyTests PRIVATE UNICODE _UNICODE)
+    target_link_libraries(ScreenResyTests PRIVATE user32 gdi32)
+    if(MSVC)
+        target_compile_options(ScreenResyTests PRIVATE /W4 /WX)
+    endif()
+    add_test(NAME ScreenResyTests COMMAND ScreenResyTests)
 endif()

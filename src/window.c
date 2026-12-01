@@ -18,6 +18,12 @@ static int g_displayCount;
 static DisplayMode *g_modes;
 static int g_modeCount;
 
+// Guards against WM_DISPLAYCHANGE reloading state mid-Apply.
+static BOOL g_applying;
+
+static HICON g_iconBig;
+static HICON g_iconSmall;
+
 static void ShowError(HWND dialog, const WCHAR *message)
 {
     MessageBoxW(dialog, message, APP_NAME, MB_OK | MB_ICONWARNING);
@@ -55,32 +61,116 @@ static BOOL ComboSelected(HWND combo, LPARAM *data)
     return TRUE;
 }
 
+static void UpdateApplyEnabled(HWND dialog)
+{
+    LPARAM unused;
+    BOOL ready = ComboSelected(GetDlgItem(dialog, IDC_DISPLAY), &unused)
+        && ComboSelected(GetDlgItem(dialog, IDC_RESOLUTION), &unused)
+        && ComboSelected(GetDlgItem(dialog, IDC_REFRESH), &unused);
+    EnableWindow(GetDlgItem(dialog, IDOK), ready);
+}
+
+// Keeps a window inside the work area of its nearest monitor (useful after shrinking resolution).
+static void EnsureWindowOnScreen(HWND window)
+{
+    RECT rect;
+    if (!GetWindowRect(window, &rect))
+        return;
+
+    HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = { .cbSize = sizeof info };
+    if (!GetMonitorInfoW(monitor, &info))
+        return;
+
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    int x = rect.left;
+    int y = rect.top;
+
+    if (x + width > info.rcWork.right)
+        x = info.rcWork.right - width;
+    if (y + height > info.rcWork.bottom)
+        y = info.rcWork.bottom - height;
+    if (x < info.rcWork.left)
+        x = info.rcWork.left;
+    if (y < info.rcWork.top)
+        y = info.rcWork.top;
+
+    if (x != rect.left || y != rect.top)
+        SetWindowPos(window, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Centers a child dialog on its parent's monitor work area so it is always visible.
+static void CenterOnParentMonitor(HWND dialog)
+{
+    RECT rect;
+    if (!GetWindowRect(dialog, &rect))
+        return;
+
+    HWND owner = GetParent(dialog);
+    HMONITOR monitor = MonitorFromWindow(owner != NULL ? owner : dialog, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = { .cbSize = sizeof info };
+    if (!GetMonitorInfoW(monitor, &info))
+        return;
+
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    int x = info.rcWork.left + ((info.rcWork.right - info.rcWork.left) - width) / 2;
+    int y = info.rcWork.top + ((info.rcWork.bottom - info.rcWork.top) - height) / 2;
+    SetWindowPos(dialog, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Formats the About line from APP_COPYRIGHT_W, replacing "(C)" with a real copyright sign.
+static void FormatAboutText(WCHAR *buffer, size_t length)
+{
+    WCHAR copyright[128];
+    const WCHAR *src = APP_COPYRIGHT_W;
+    size_t used = 0;
+
+    while (*src != L'\0' && used + 1 < ARRAYSIZE(copyright)) {
+        if (src[0] == L'(' && (src[1] == L'C' || src[1] == L'c') && src[2] == L')') {
+            copyright[used++] = 0x00A9;
+            src += 3;
+        } else {
+            copyright[used++] = *src++;
+        }
+    }
+    copyright[used] = L'\0';
+    StringCchPrintfW(buffer, length, L"%ls %ls  \x00B7  %ls", APP_NAME, APP_VERSION_W, copyright);
+}
+
 // Lists the refresh rates of the selected resolution, keeping `preferred` if it has it.
 static void LoadRefreshRates(HWND dialog, int preferred)
 {
     HWND refresh = GetDlgItem(dialog, IDC_REFRESH);
     LPARAM resolution;
 
+    SendMessageW(refresh, WM_SETREDRAW, FALSE, 0);
     SendMessageW(refresh, CB_RESETCONTENT, 0, 0);
-    if (!ComboSelected(GetDlgItem(dialog, IDC_RESOLUTION), &resolution))
-        return;
 
-    for (int i = 0; i < g_modeCount; i++) {
-        if (MAKELPARAM(g_modes[i].width, g_modes[i].height) == resolution) {
-            WCHAR text[32];
-            StringCchPrintfW(text, ARRAYSIZE(text), L"%d Hz", g_modes[i].frequency);
-            ComboAdd(refresh, text, g_modes[i].frequency);
+    if (ComboSelected(GetDlgItem(dialog, IDC_RESOLUTION), &resolution)) {
+        for (int i = 0; i < g_modeCount; i++) {
+            if (MAKELPARAM(g_modes[i].width, g_modes[i].height) == resolution) {
+                WCHAR text[32];
+                StringCchPrintfW(text, ARRAYSIZE(text), L"%d Hz", g_modes[i].frequency);
+                ComboAdd(refresh, text, g_modes[i].frequency);
+            }
         }
+
+        if (!ComboSelect(refresh, preferred))
+            SendMessageW(refresh, CB_SETCURSEL, 0, 0); // the highest
     }
 
-    if (!ComboSelect(refresh, preferred))
-        SendMessageW(refresh, CB_SETCURSEL, 0, 0); // the highest
+    SendMessageW(refresh, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(refresh, NULL, TRUE);
+    UpdateApplyEnabled(dialog);
 }
 
 // Shows what the selected display supports, with its current settings selected.
 static void LoadSettings(HWND dialog)
 {
     HWND resolution = GetDlgItem(dialog, IDC_RESOLUTION);
+    HWND refresh = GetDlgItem(dialog, IDC_REFRESH);
     HWND scale = GetDlgItem(dialog, IDC_SCALE);
     LPARAM index;
     DisplayMode current;
@@ -90,7 +180,7 @@ static void LoadSettings(HWND dialog)
     WCHAR text[64];
 
     SendMessageW(resolution, CB_RESETCONTENT, 0, 0);
-    SendMessageW(GetDlgItem(dialog, IDC_REFRESH), CB_RESETCONTENT, 0, 0);
+    SendMessageW(refresh, CB_RESETCONTENT, 0, 0);
     SendMessageW(scale, CB_RESETCONTENT, 0, 0);
     SetDlgItemTextW(dialog, IDC_CURRENT, L"");
     EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
@@ -108,19 +198,25 @@ static void LoadSettings(HWND dialog)
     }
 
     // Modes are sorted, so each resolution's refresh rates sit together: list its first one.
+    SendMessageW(resolution, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(resolution, CB_INITSTORAGE, 64, 64 * 16 * sizeof(WCHAR));
     for (int i = 0; i < g_modeCount; i++) {
         if (i == 0 || g_modes[i].width != g_modes[i - 1].width || g_modes[i].height != g_modes[i - 1].height) {
             StringCchPrintfW(text, ARRAYSIZE(text), L"%d \x00D7 %d", g_modes[i].width, g_modes[i].height);
             ComboAdd(resolution, text, MAKELPARAM(g_modes[i].width, g_modes[i].height));
         }
     }
-    BOOL listed = ComboSelect(resolution, MAKELPARAM(current.width, current.height));
+    ComboSelect(resolution, MAKELPARAM(current.width, current.height));
+    SendMessageW(resolution, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(resolution, NULL, TRUE);
+
     LoadRefreshRates(dialog, current.frequency);
 
     StringCchPrintfW(summary, ARRAYSIZE(summary), L"Current:  %d \x00D7 %d,  %d Hz",
         current.width, current.height, current.frequency);
 
     // Scale comes from an undocumented part of Windows, so the rest must work without it.
+    SendMessageW(scale, WM_SETREDRAW, FALSE, 0);
     if (DisplayGetScale(display, &scaleInfo, error)) {
         for (int i = 0; i < ScaleStepCount && ScaleSteps[i] <= scaleInfo.maximum; i++) {
             StringCchPrintfW(text, ARRAYSIZE(text),
@@ -131,10 +227,12 @@ static void LoadSettings(HWND dialog)
         StringCchPrintfW(text, ARRAYSIZE(text), L",  %d%%", scaleInfo.current);
         StringCchCatW(summary, ARRAYSIZE(summary), text);
     }
+    SendMessageW(scale, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(scale, NULL, TRUE);
     EnableWindow(scale, SendMessageW(scale, CB_GETCOUNT, 0, 0) > 0);
 
     SetDlgItemTextW(dialog, IDC_CURRENT, summary);
-    EnableWindow(GetDlgItem(dialog, IDOK), listed);
+    UpdateApplyEnabled(dialog);
 }
 
 // Fills the display list, then the settings of the selected display. Selects the display named
@@ -146,6 +244,7 @@ static void LoadDisplays(HWND dialog, const WCHAR *deviceName)
     int selected = 0;
     BOOL found = FALSE;
 
+    SendMessageW(combo, WM_SETREDRAW, FALSE, 0);
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
     if (!DisplayGetAll(g_displays, &g_displayCount, error)) {
         g_displayCount = 0;
@@ -168,6 +267,9 @@ static void LoadDisplays(HWND dialog, const WCHAR *deviceName)
     if (g_displayCount > 0)
         ComboSelect(combo, selected);
 
+    SendMessageW(combo, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(combo, NULL, TRUE);
+
     LoadSettings(dialog);
 }
 
@@ -184,24 +286,27 @@ static void UpdateCountdown(HWND dialog, int secondsLeft)
 // Ends with IDOK to keep and IDCANCEL to revert.
 static INT_PTR CALLBACK KeepProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    static int secondsLeft;
     UNREFERENCED_PARAMETER(lParam);
 
     switch (message) {
     case WM_INITDIALOG:
-        secondsLeft = KEEP_TIMEOUT_SECONDS;
-        UpdateCountdown(dialog, secondsLeft);
+        SetWindowLongPtrW(dialog, DWLP_USER, KEEP_TIMEOUT_SECONDS);
+        UpdateCountdown(dialog, KEEP_TIMEOUT_SECONDS);
+        CenterOnParentMonitor(dialog);
         SetTimer(dialog, KEEP_TIMER, 1000, NULL);
         return TRUE;
 
-    case WM_TIMER:
-        if (--secondsLeft <= 0) {
+    case WM_TIMER: {
+        int secondsLeft = (int)GetWindowLongPtrW(dialog, DWLP_USER) - 1;
+        SetWindowLongPtrW(dialog, DWLP_USER, secondsLeft);
+        if (secondsLeft <= 0) {
             KillTimer(dialog, KEEP_TIMER);
             EndDialog(dialog, IDCANCEL);
         } else {
             UpdateCountdown(dialog, secondsLeft);
         }
         return TRUE;
+    }
 
     case WM_COMMAND:
         if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
@@ -209,6 +314,10 @@ static INT_PTR CALLBACK KeepProc(HWND dialog, UINT message, WPARAM wParam, LPARA
             EndDialog(dialog, LOWORD(wParam));
             return TRUE;
         }
+        break;
+
+    case WM_DESTROY:
+        KillTimer(dialog, KEEP_TIMER);
         break;
     }
     return FALSE;
@@ -249,7 +358,7 @@ static BOOL ApplySettings(HWND dialog, const Display *display, DisplayMode mode,
     if (ok) {
         keep = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_KEEP), dialog, KeepProc, 0) == IDOK;
         if (keep)
-            ok = DisplaySetMode(display, mode.width, mode.height, mode.frequency, TRUE, error);
+            ok = DisplayPersistMode(display, mode.width, mode.height, mode.frequency, error);
     }
 
     if (!keep) {
@@ -281,27 +390,54 @@ static void Apply(HWND dialog)
     ComboSelected(GetDlgItem(dialog, IDC_SCALE), &scale); // stays 0 when scale is not available
 
     const Display *display = &g_displays[index];
+    StringCchCopyW(deviceName, ARRAYSIZE(deviceName), display->deviceName);
     DisplayMode mode = { LOWORD(resolution), HIWORD(resolution), (int)refresh };
 
-    if (!ApplySettings(dialog, display, mode, (int)scale, error))
+    g_applying = TRUE;
+    BOOL ok = ApplySettings(dialog, display, mode, (int)scale, error);
+    g_applying = FALSE;
+
+    if (!ok)
         ShowError(dialog, error);
 
-    // Reloading replaces g_displays, which `display` points into.
-    StringCchCopyW(deviceName, ARRAYSIZE(deviceName), display->deviceName);
     LoadDisplays(dialog, deviceName);
+    EnsureWindowOnScreen(dialog);
 }
 
 static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
-    case WM_INITDIALOG:
+    case WM_INITDIALOG: {
+        HINSTANCE instance = GetModuleHandleW(NULL);
+        g_iconBig = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+        g_iconSmall = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        if (g_iconBig != NULL)
+            SendMessageW(dialog, WM_SETICON, ICON_BIG, (LPARAM)g_iconBig);
+        if (g_iconSmall != NULL)
+            SendMessageW(dialog, WM_SETICON, ICON_SMALL, (LPARAM)g_iconSmall);
+
+        WCHAR about[160];
+        FormatAboutText(about, ARRAYSIZE(about));
         SetWindowTextW(dialog, APP_NAME L" " APP_VERSION_W);
-        // "(C)" in the shared copyright text becomes a real copyright sign here.
-        SetDlgItemTextW(dialog, IDC_ABOUT, APP_NAME L" " APP_VERSION_W L"  \x00B7  Copyright \x00A9 2023-2026 Joe Farrell");
+        SetDlgItemTextW(dialog, IDC_ABOUT, about);
         SetDlgItemTextW(dialog, IDC_AUTHOR, L"<a>" APP_AUTHOR_URL L"</a>");
         SendDlgItemMessageW(dialog, IDC_RESOLUTION, CB_SETMINVISIBLE, 16, 0);
         SendDlgItemMessageW(dialog, IDC_REFRESH, CB_SETMINVISIBLE, 16, 0);
         LoadDisplays(dialog, NULL);
+        return TRUE;
+    }
+
+    case WM_DISPLAYCHANGE:
+        if (!g_applying) {
+            WCHAR deviceName[CCHDEVICENAME] = L"";
+            LPARAM index;
+            if (ComboSelected(GetDlgItem(dialog, IDC_DISPLAY), &index) && index >= 0 && index < g_displayCount)
+                StringCchCopyW(deviceName, ARRAYSIZE(deviceName), g_displays[index].deviceName);
+            LoadDisplays(dialog, deviceName[0] != L'\0' ? deviceName : NULL);
+            EnsureWindowOnScreen(dialog);
+        }
         return TRUE;
 
     case WM_COMMAND:
@@ -317,6 +453,11 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wParam, LPARA
                 ComboSelected(GetDlgItem(dialog, IDC_REFRESH), &refresh);
                 LoadRefreshRates(dialog, (int)refresh);
             }
+            return TRUE;
+
+        case IDC_REFRESH:
+            if (HIWORD(wParam) == CBN_SELCHANGE)
+                UpdateApplyEnabled(dialog);
             return TRUE;
 
         case IDOK:
@@ -348,6 +489,17 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wParam, LPARA
         }
         break;
     }
+
+    case WM_DESTROY:
+        if (g_iconBig != NULL) {
+            DestroyIcon(g_iconBig);
+            g_iconBig = NULL;
+        }
+        if (g_iconSmall != NULL) {
+            DestroyIcon(g_iconSmall);
+            g_iconSmall = NULL;
+        }
+        break;
     }
     return FALSE;
 }
@@ -360,6 +512,7 @@ int WindowRun(void)
     INT_PTR result = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_MAIN), NULL, MainProc, 0);
     free(g_modes);
     g_modes = NULL;
+    g_modeCount = 0;
 
     if (result == -1) {
         MessageBoxW(NULL, L"The ScreenResy window could not be opened.", APP_NAME, MB_OK | MB_ICONERROR);

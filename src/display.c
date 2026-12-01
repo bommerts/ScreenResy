@@ -1,5 +1,6 @@
 #include "display.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <strsafe.h>
@@ -54,12 +55,43 @@ BOOL DisplayIsScaleStep(int percent)
 
 void DisplayFormatScaleSteps(WCHAR *text, size_t length)
 {
+    if (length == 0)
+        return;
+
+    WCHAR *cursor = text;
+    size_t remaining = length;
     text[0] = L'\0';
+
     for (int i = 0; i < ScaleStepCount; i++) {
-        WCHAR step[16];
-        StringCchPrintfW(step, ARRAYSIZE(step), i == 0 ? L"%d" : L", %d", ScaleSteps[i]);
-        StringCchCatW(text, length, step);
+        if (FAILED(StringCchPrintfExW(cursor, remaining, &cursor, &remaining, 0,
+                i == 0 ? L"%d" : L", %d", ScaleSteps[i]))) {
+            break;
+        }
     }
+}
+
+int DisplayParseNumber(const WCHAR *deviceName)
+{
+    int number = 0;
+    if (deviceName == NULL)
+        return 0;
+
+    for (const WCHAR *p = deviceName; *p != L'\0'; p++) {
+        if (*p >= L'0' && *p <= L'9') {
+            int digit = *p - L'0';
+            if (number <= (INT_MAX - digit) / 10)
+                number = number * 10 + digit;
+        }
+    }
+    return number;
+}
+
+static void FormatModeDescription(WCHAR *buffer, size_t length, int width, int height, int frequency)
+{
+    if (frequency == 0)
+        StringCchPrintfW(buffer, length, L"%dx%d", width, height);
+    else
+        StringCchPrintfW(buffer, length, L"%dx%d at %d Hz", width, height, frequency);
 }
 
 static const WCHAR *DescribeChangeResult(LONG result, WCHAR *buffer, size_t length)
@@ -84,8 +116,8 @@ static BOOL QueryActivePaths(DISPLAYCONFIG_PATH_INFO **paths, UINT32 *pathCount)
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, pathCount, &modeCount) != ERROR_SUCCESS)
             break;
 
-        DISPLAYCONFIG_PATH_INFO *pathBuffer = calloc(*pathCount + 1, sizeof *pathBuffer);
-        DISPLAYCONFIG_MODE_INFO *modeBuffer = calloc(modeCount + 1, sizeof *modeBuffer);
+        DISPLAYCONFIG_PATH_INFO *pathBuffer = calloc((size_t)*pathCount + 1, sizeof *pathBuffer);
+        DISPLAYCONFIG_MODE_INFO *modeBuffer = calloc((size_t)modeCount + 1, sizeof *modeBuffer);
         LONG result = ERROR_OUTOFMEMORY;
         if (pathBuffer != NULL && modeBuffer != NULL)
             result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, pathCount, pathBuffer, &modeCount, modeBuffer, NULL);
@@ -104,7 +136,11 @@ static BOOL QueryActivePaths(DISPLAYCONFIG_PATH_INFO **paths, UINT32 *pathCount)
 
 static int CompareDisplays(const void *left, const void *right)
 {
-    return ((const Display *)left)->number - ((const Display *)right)->number;
+    const Display *a = left;
+    const Display *b = right;
+    if (a->number != b->number)
+        return (a->number > b->number) - (a->number < b->number);
+    return wcscmp(a->deviceName, b->deviceName);
 }
 
 BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error)
@@ -128,8 +164,10 @@ BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error)
         // Duplicated ("cloned") monitors share one source, and so one resolution and scale.
         BOOL known = FALSE;
         for (int j = 0; j < *count; j++) {
-            if (wcscmp(displays[j].deviceName, source.viewGdiDeviceName) == 0)
+            if (wcscmp(displays[j].deviceName, source.viewGdiDeviceName) == 0) {
                 known = TRUE;
+                break;
+            }
         }
         if (known)
             continue;
@@ -151,12 +189,7 @@ BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error)
         StringCchCopyW(display->friendlyName, ARRAYSIZE(display->friendlyName), name);
         display->adapterId = paths[i].sourceInfo.adapterId;
         display->sourceId = paths[i].sourceInfo.id;
-
-        // "\\.\DISPLAY2" -> 2
-        for (const WCHAR *p = display->deviceName; *p != L'\0'; p++) {
-            if (*p >= L'0' && *p <= L'9')
-                display->number = display->number * 10 + (*p - L'0');
-        }
+        display->number = DisplayParseNumber(display->deviceName);
 
         // Windows always places the primary display at the origin of the desktop.
         DEVMODEW current = { .dmSize = sizeof current };
@@ -190,10 +223,27 @@ static int CompareModes(const void *left, const void *right)
     const DisplayMode *a = left;
     const DisplayMode *b = right;
     if (a->width != b->width)
-        return b->width - a->width;
+        return (b->width > a->width) - (b->width < a->width);
     if (a->height != b->height)
-        return b->height - a->height;
-    return b->frequency - a->frequency;
+        return (b->height > a->height) - (b->height < a->height);
+    return (b->frequency > a->frequency) - (b->frequency < a->frequency);
+}
+
+// Checks directly against the driver's mode list with no heap allocations or sorting.
+static BOOL DisplayModeIsListed(const Display *display, int width, int height, int frequency)
+{
+    DEVMODEW mode;
+    for (DWORD i = 0;; i++) {
+        mode.dmSize = sizeof mode;
+        mode.dmDriverExtra = 0;
+        if (!EnumDisplaySettingsExW(display->deviceName, i, &mode, 0))
+            break;
+        if ((int)mode.dmPelsWidth == width && (int)mode.dmPelsHeight == height
+            && (int)mode.dmDisplayFrequency == frequency) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 BOOL DisplayGetModes(const Display *display, DisplayMode **modes, int *count, WCHAR *error)
@@ -201,19 +251,31 @@ BOOL DisplayGetModes(const Display *display, DisplayMode **modes, int *count, WC
     DisplayMode *list = NULL;
     int used = 0;
     int capacity = 0;
-    DEVMODEW mode = { .dmSize = sizeof mode };
+    DEVMODEW mode;
 
     *modes = NULL;
     *count = 0;
-    for (DWORD i = 0; EnumDisplaySettingsExW(display->deviceName, i, &mode, 0); i++) {
+    for (DWORD i = 0;; i++) {
+        mode.dmSize = sizeof mode;
+        mode.dmDriverExtra = 0;
+        if (!EnumDisplaySettingsExW(display->deviceName, i, &mode, 0))
+            break;
+        if (mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0)
+            continue;
+
         if (used == capacity) {
-            capacity = capacity == 0 ? 256 : capacity * 2;
-            DisplayMode *grown = realloc(list, (size_t)capacity * sizeof *list);
+            if (capacity > INT_MAX / 2) {
+                free(list);
+                return Fail(error, L"Not enough memory to list the display modes.");
+            }
+            int nextCapacity = capacity == 0 ? 256 : capacity * 2;
+            DisplayMode *grown = realloc(list, (size_t)nextCapacity * sizeof *list);
             if (grown == NULL) {
                 free(list);
                 return Fail(error, L"Not enough memory to list the display modes.");
             }
             list = grown;
+            capacity = nextCapacity;
         }
         list[used].width = (int)mode.dmPelsWidth;
         list[used].height = (int)mode.dmPelsHeight;
@@ -236,41 +298,33 @@ BOOL DisplayGetModes(const Display *display, DisplayMode **modes, int *count, WC
     return TRUE;
 }
 
+static void FillModeRequest(DEVMODEW *mode, int width, int height, int frequency)
+{
+    ZeroMemory(mode, sizeof *mode);
+    mode->dmSize = sizeof *mode;
+    mode->dmPelsWidth = (DWORD)width;
+    mode->dmPelsHeight = (DWORD)height;
+    mode->dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if (frequency != 0) {
+        mode->dmDisplayFrequency = (DWORD)frequency;
+        mode->dmFields |= DM_DISPLAYFREQUENCY;
+    }
+}
+
 BOOL DisplaySetMode(const Display *display, int width, int height, int frequency, BOOL persist, WCHAR *error)
 {
     WCHAR description[64];
     WCHAR reason[96];
 
-    if (frequency == 0)
-        StringCchPrintfW(description, ARRAYSIZE(description), L"%dx%d", width, height);
-    else
-        StringCchPrintfW(description, ARRAYSIZE(description), L"%dx%d at %d Hz", width, height, frequency);
+    FormatModeDescription(description, ARRAYSIZE(description), width, height, frequency);
 
     // Some drivers accept a refresh rate they never offered and then run at something else,
     // so a requested rate has to be one the display lists.
-    if (frequency != 0) {
-        DisplayMode *modes;
-        int count;
-        BOOL listed = FALSE;
-        if (!DisplayGetModes(display, &modes, &count, error))
-            return FALSE;
-        for (int i = 0; i < count; i++) {
-            if (modes[i].width == width && modes[i].height == height && modes[i].frequency == frequency)
-                listed = TRUE;
-        }
-        free(modes);
-        if (!listed)
-            return Fail(error, L"Could not set %ls: the display does not list that mode.", description);
-    }
+    if (frequency != 0 && !DisplayModeIsListed(display, width, height, frequency))
+        return Fail(error, L"Could not set %ls: the display does not list that mode.", description);
 
-    DEVMODEW mode = { .dmSize = sizeof mode };
-    mode.dmPelsWidth = (DWORD)width;
-    mode.dmPelsHeight = (DWORD)height;
-    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    if (frequency != 0) {
-        mode.dmDisplayFrequency = (DWORD)frequency;
-        mode.dmFields |= DM_DISPLAYFREQUENCY;
-    }
+    DEVMODEW mode;
+    FillModeRequest(&mode, width, height, frequency);
 
     // Ask the driver whether it can do this before touching the screen.
     LONG result = ChangeDisplaySettingsExW(display->deviceName, &mode, NULL, CDS_TEST, NULL);
@@ -279,6 +333,24 @@ BOOL DisplaySetMode(const Display *display, int width, int height, int frequency
 
     if (result != DISP_CHANGE_SUCCESSFUL) {
         return Fail(error, L"Could not set %ls: %ls.", description,
+            DescribeChangeResult(result, reason, ARRAYSIZE(reason)));
+    }
+    return TRUE;
+}
+
+BOOL DisplayPersistMode(const Display *display, int width, int height, int frequency, WCHAR *error)
+{
+    WCHAR description[64];
+    WCHAR reason[96];
+    DEVMODEW mode;
+
+    FormatModeDescription(description, ARRAYSIZE(description), width, height, frequency);
+    FillModeRequest(&mode, width, height, frequency);
+
+    LONG result = ChangeDisplaySettingsExW(
+        display->deviceName, &mode, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    if (result != DISP_CHANGE_SUCCESSFUL) {
+        return Fail(error, L"Could not save %ls: %ls.", description,
             DescribeChangeResult(result, reason, ARRAYSIZE(reason)));
     }
     return TRUE;
@@ -311,18 +383,20 @@ BOOL DisplayGetScale(const Display *display, ScaleInfo *scale, WCHAR *error)
     // 100%, so minScaleRel says how many steps the recommended scale sits above 100%.
     int recommended = -request.minScaleRel;
     int maximum = recommended + request.maxScaleRel;
-    if (recommended < 0 || maximum < recommended || maximum >= ScaleStepCount) {
+    if (recommended < 0 || recommended >= ScaleStepCount || maximum < recommended) {
         return Fail(error, L"Windows reported a scale range for display %d that ScreenResy does not understand.",
             display->number);
     }
+    if (maximum >= ScaleStepCount)
+        maximum = ScaleStepCount - 1;
 
-    int relative = request.curScaleRel;
-    if (relative < request.minScaleRel)
-        relative = request.minScaleRel;
-    if (relative > request.maxScaleRel)
-        relative = request.maxScaleRel;
+    int currentIndex = recommended + request.curScaleRel;
+    if (currentIndex < 0)
+        currentIndex = 0;
+    if (currentIndex > maximum)
+        currentIndex = maximum;
 
-    scale->current = ScaleSteps[recommended + relative];
+    scale->current = ScaleSteps[currentIndex];
     scale->recommended = ScaleSteps[recommended];
     scale->maximum = ScaleSteps[maximum];
     return TRUE;

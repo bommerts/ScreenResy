@@ -49,6 +49,10 @@ BOOL DisplayGetModes(const Display *display, DisplayMode **modes, int *count, WC
 // mode lasts until DisplayRestoreSavedMode or sign-out.
 BOOL DisplaySetMode(const Display *display, int width, int height, int frequency, BOOL persist, WCHAR *error);
 
+// Saves the mode to the registry without resetting the display hardware, avoiding a second
+// screen flicker after a temporary DisplaySetMode is confirmed.
+BOOL DisplayPersistMode(const Display *display, int width, int height, int frequency, WCHAR *error);
+
 // Returns to the saved mode, undoing a DisplaySetMode made without `persist`.
 BOOL DisplayRestoreSavedMode(const Display *display, WCHAR *error);
 
@@ -60,3 +64,6 @@ BOOL DisplayIsScaleStep(int percent);
 
 // Writes "100, 125, 150, ..." into `text`.
 void DisplayFormatScaleSteps(WCHAR *text, size_t length);
+
+// Extracts the display number from a GDI device name such as "\\.\DISPLAY2".
+int DisplayParseNumber(const WCHAR *deviceName);
