@@ -4,6 +4,8 @@ Change a Windows display's resolution, refresh rate and scale, from a small wind
 
 ScreenResy is a lightweight native program written in pure C (~180 KB portable exe) with zero external runtime dependencies. Download the portable exe or run the Windows installer. Works on Windows 10 and Windows 11 (64-bit).
 
+![ScreenResy window showing display, resolution, refresh rate, and scale selectors](docs/screenshot.png)
+
 - **One step.** Set resolution, refresh rate and scale together in one command, so a shortcut or a hotkey can switch your whole setup.
 - **Only what your display can do.** The window lists the modes and scales your display supports, and the command line refuses anything else and says why.
 - **No blank screens.** After a mode change the window asks whether to keep it, and puts the old settings back by itself if you don't answer.
