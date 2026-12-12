@@ -32,15 +32,17 @@ END
 
 // Revert comes first so it has the focus: a stray Enter should undo the change, not confirm it.
 // No close box; Esc reverts.
-IDD_KEEP DIALOGEX 0, 0, 220, 54
+IDD_KEEP DIALOGEX 0, 0, 220, 74
 STYLE DS_SHELLFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION
 EXSTYLE WS_EX_TOPMOST
 CAPTION "Keep these display settings?"
 FONT 9, "Segoe UI"
 BEGIN
-    DEFPUSHBUTTON   "&Revert", IDCANCEL, 99, 33, 50, 14
-    PUSHBUTTON      "&Keep changes", IDOK, 153, 33, 60, 14
+    DEFPUSHBUTTON   "&Revert", IDCANCEL, 99, 53, 50, 14
+    PUSHBUTTON      "&Keep changes", IDOK, 153, 53, 60, 14
     LTEXT           "", IDC_COUNTDOWN, 7, 9, 206, 16
+    LTEXT           "&Scale:", -1, 7, 31, 52, 8
+    COMBOBOX        IDC_SCALE, 62, 29, 151, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 END
 
 VS_VERSION_INFO VERSIONINFO

@@ -33,7 +33,7 @@ static const WCHAR Usage[] =
     L"  ScreenResy -d 150\n"
     L"\n"
     L"Exit codes:\n"
-    L"  0  success    1  invalid arguments    2  Windows refused the change\n";
+    L"  0  success    1  invalid arguments    2  display detection or change failed\n";
 
 // What the arguments asked for. A number of 0 means the option was not given.
 typedef struct Options {
@@ -253,46 +253,15 @@ static BOOL Parse(int argc, wchar_t **argv, Options *options)
 
 static BOOL Apply(const Display *display, const Options *options, WCHAR *error)
 {
-    // Catch a mistyped scale before the resolution is changed, not after.
-    if (options->scale != 0 && !DisplayIsScaleStep(options->scale)) {
-        WCHAR steps[128];
-        DisplayFormatScaleSteps(steps, ARRAYSIZE(steps));
-        StringCchPrintfW(error, DISPLAY_ERROR_LENGTH, L"%d%% is not a scale Windows offers. Use one of: %ls.",
-            options->scale, steps);
+    DisplayMode mode = { options->width, options->height, options->refresh };
+    if (!DisplayApply(display, &mode, options->scale, NULL, NULL, error))
         return FALSE;
-    }
 
-    if (options->width != 0 || options->refresh != 0) {
-        DisplayMode current;
-        if (!DisplayGetCurrentMode(display, &current, error))
-            return FALSE;
-
-        int targetWidth = options->width != 0 ? options->width : current.width;
-        int targetHeight = options->width != 0 ? options->height : current.height;
-        BOOL alreadyMatches = current.width == targetWidth && current.height == targetHeight
-            && (options->refresh == 0 || current.frequency == options->refresh);
-
-        if (alreadyMatches) {
-            if (!DisplayPersistMode(display, current.width, current.height, current.frequency, error))
-                return FALSE;
-            Print(L"Display %d: resolution set to %dx%d at %d Hz\n",
-                display->number, current.width, current.height, current.frequency);
-        } else {
-            if (!DisplaySetMode(display, targetWidth, targetHeight, options->refresh, TRUE, error))
-                return FALSE;
-            if (!DisplayGetCurrentMode(display, &current, error))
-                return FALSE;
-            Print(L"Display %d: resolution set to %dx%d at %d Hz\n",
-                display->number, current.width, current.height, current.frequency);
-        }
-    }
-
-    // After the resolution, because the highest scale a display allows depends on it.
-    if (options->scale != 0) {
-        if (!DisplaySetScale(display, options->scale, error))
-            return FALSE;
+    if (options->width != 0 || options->refresh != 0)
+        Print(L"Display %d: resolution set to %dx%d at %d Hz\n",
+            display->number, mode.width, mode.height, mode.frequency);
+    if (options->scale != 0)
         Print(L"Display %d: scale set to %d%%\n", display->number, options->scale);
-    }
     return TRUE;
 }
 
@@ -342,17 +311,6 @@ static BOOL ListDisplay(const Display *display, WCHAR *error)
     return TRUE;
 }
 
-static const Display *FindDisplay(const Display *displays, int count, int monitorNumber)
-{
-    for (int i = 0; i < count; i++) {
-        if (monitorNumber != 0 ? displays[i].number == monitorNumber : displays[i].isPrimary)
-            return &displays[i];
-    }
-    if (monitorNumber == 0 && count > 0)
-        return &displays[0];
-    return NULL;
-}
-
 static void ReportMissingDisplay(const Display *displays, int count, int monitorNumber)
 {
     WCHAR available[128] = L"";
@@ -400,7 +358,7 @@ int CommandLineRun(int argc, wchar_t **argv)
 
     if (options.list) {
         if (options.monitor != 0) {
-            const Display *selected = FindDisplay(displays, count, options.monitor);
+            const Display *selected = DisplayFind(displays, count, options.monitor);
             if (selected == NULL) {
                 ReportMissingDisplay(displays, count, options.monitor);
                 return EXIT_INVALID_ARGUMENTS;
@@ -420,8 +378,12 @@ int CommandLineRun(int argc, wchar_t **argv)
         return EXIT_OK;
     }
 
-    const Display *display = FindDisplay(displays, count, options.monitor);
+    const Display *display = DisplayFind(displays, count, options.monitor);
     if (display == NULL) {
+        if (options.monitor == 0) {
+            PrintError(L"Could not identify the primary display. Use --list and specify -m <display>.");
+            return EXIT_CHANGE_FAILED;
+        }
         ReportMissingDisplay(displays, count, options.monitor);
         return EXIT_INVALID_ARGUMENTS;
     }

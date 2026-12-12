@@ -194,7 +194,8 @@ BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error)
         // Windows always places the primary display at the origin of the desktop.
         DEVMODEW current = { .dmSize = sizeof current };
         if (EnumDisplaySettingsExW(display->deviceName, ENUM_CURRENT_SETTINGS, &current, 0))
-            display->isPrimary = current.dmPosition.x == 0 && current.dmPosition.y == 0;
+            display->isPrimary = (current.dmFields & DM_POSITION) != 0
+                && current.dmPosition.x == 0 && current.dmPosition.y == 0;
     }
     free(paths);
 
@@ -205,16 +206,36 @@ BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error)
     return TRUE;
 }
 
-BOOL DisplayGetCurrentMode(const Display *display, DisplayMode *mode, WCHAR *error)
+const Display *DisplayFind(const Display *displays, int count, int number)
 {
-    DEVMODEW current = { .dmSize = sizeof current };
-    if (!EnumDisplaySettingsExW(display->deviceName, ENUM_CURRENT_SETTINGS, &current, 0))
+    const Display *match = NULL;
+    for (int i = 0; i < count; i++) {
+        if (number == 0 ? displays[i].isPrimary : displays[i].number == number) {
+            if (match != NULL)
+                return NULL;
+            match = &displays[i];
+        }
+    }
+    return match;
+}
+
+static BOOL ReadMode(const Display *display, DEVMODEW *current, DisplayMode *mode, WCHAR *error)
+{
+    ZeroMemory(current, sizeof *current);
+    current->dmSize = sizeof *current;
+    if (!EnumDisplaySettingsExW(display->deviceName, ENUM_CURRENT_SETTINGS, current, 0))
         return Fail(error, L"Could not read the current mode of %ls.", display->deviceName);
 
-    mode->width = (int)current.dmPelsWidth;
-    mode->height = (int)current.dmPelsHeight;
-    mode->frequency = (int)current.dmDisplayFrequency;
+    mode->width = (int)current->dmPelsWidth;
+    mode->height = (int)current->dmPelsHeight;
+    mode->frequency = (int)current->dmDisplayFrequency;
     return TRUE;
+}
+
+BOOL DisplayGetCurrentMode(const Display *display, DisplayMode *mode, WCHAR *error)
+{
+    DEVMODEW current;
+    return ReadMode(display, &current, mode, error);
 }
 
 // Largest first.
@@ -311,7 +332,7 @@ static void FillModeRequest(DEVMODEW *mode, int width, int height, int frequency
     }
 }
 
-BOOL DisplaySetMode(const Display *display, int width, int height, int frequency, BOOL persist, WCHAR *error)
+static BOOL PreviewMode(const Display *display, int width, int height, int frequency, WCHAR *error)
 {
     WCHAR description[64];
     WCHAR reason[96];
@@ -329,7 +350,7 @@ BOOL DisplaySetMode(const Display *display, int width, int height, int frequency
     // Ask the driver whether it can do this before touching the screen.
     LONG result = ChangeDisplaySettingsExW(display->deviceName, &mode, NULL, CDS_TEST, NULL);
     if (result == DISP_CHANGE_SUCCESSFUL)
-        result = ChangeDisplaySettingsExW(display->deviceName, &mode, NULL, persist ? CDS_UPDATEREGISTRY : 0, NULL);
+        result = ChangeDisplaySettingsExW(display->deviceName, &mode, NULL, 0, NULL);
 
     if (result != DISP_CHANGE_SUCCESSFUL) {
         return Fail(error, L"Could not set %ls: %ls.", description,
@@ -338,7 +359,7 @@ BOOL DisplaySetMode(const Display *display, int width, int height, int frequency
     return TRUE;
 }
 
-BOOL DisplayPersistMode(const Display *display, int width, int height, int frequency, WCHAR *error)
+static BOOL PersistMode(const Display *display, int width, int height, int frequency, WCHAR *error)
 {
     WCHAR description[64];
     WCHAR reason[96];
@@ -347,21 +368,19 @@ BOOL DisplayPersistMode(const Display *display, int width, int height, int frequ
     FormatModeDescription(description, ARRAYSIZE(description), width, height, frequency);
     FillModeRequest(&mode, width, height, frequency);
 
+    // DISP_CHANGE_RESTART can write the registry even though the live change failed.
+    DEVMODEW saved = { .dmSize = sizeof saved };
+    BOOL haveSaved = EnumDisplaySettingsExW(display->deviceName, ENUM_REGISTRY_SETTINGS, &saved, 0);
     LONG result = ChangeDisplaySettingsExW(
         display->deviceName, &mode, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    if (result == DISP_CHANGE_RESTART) {
+        if (!haveSaved || ChangeDisplaySettingsExW(display->deviceName, &saved, NULL,
+                CDS_UPDATEREGISTRY | CDS_NORESET, NULL) != DISP_CHANGE_SUCCESSFUL)
+            return Fail(error, L"Windows requested a restart. Check the saved display settings before restarting.");
+        return Fail(error, L"Windows requested a restart. The previous saved mode was restored.");
+    }
     if (result != DISP_CHANGE_SUCCESSFUL) {
         return Fail(error, L"Could not save %ls: %ls.", description,
-            DescribeChangeResult(result, reason, ARRAYSIZE(reason)));
-    }
-    return TRUE;
-}
-
-BOOL DisplayRestoreSavedMode(const Display *display, WCHAR *error)
-{
-    WCHAR reason[96];
-    LONG result = ChangeDisplaySettingsExW(display->deviceName, NULL, NULL, 0, NULL);
-    if (result != DISP_CHANGE_SUCCESSFUL) {
-        return Fail(error, L"Could not restore the previous display mode: %ls.",
             DescribeChangeResult(result, reason, ARRAYSIZE(reason)));
     }
     return TRUE;
@@ -402,15 +421,21 @@ BOOL DisplayGetScale(const Display *display, ScaleInfo *scale, WCHAR *error)
     return TRUE;
 }
 
-BOOL DisplaySetScale(const Display *display, int percent, WCHAR *error)
+static BOOL ValidateScale(int percent, WCHAR *error)
 {
-    int step = StepIndex(percent);
-    if (step < 0) {
+    if (!DisplayIsScaleStep(percent)) {
         WCHAR steps[128];
         DisplayFormatScaleSteps(steps, ARRAYSIZE(steps));
         return Fail(error, L"%d%% is not a scale Windows offers. Use one of: %ls.", percent, steps);
     }
 
+    return TRUE;
+}
+
+static BOOL SetScale(const Display *display, int percent, WCHAR *error)
+{
+    if (!ValidateScale(percent, error))
+        return FALSE;
     ScaleInfo info;
     if (!DisplayGetScale(display, &info, error))
         return FALSE;
@@ -419,17 +444,133 @@ BOOL DisplaySetScale(const Display *display, int percent, WCHAR *error)
             percent, display->number, info.maximum);
     }
 
+    if (percent == info.current)
+        return TRUE;
+
     DpiScaleSet request = { 0 };
     request.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE;
     request.header.size = sizeof request;
     request.header.adapterId = display->adapterId;
     request.header.id = display->sourceId;
-    request.scaleRel = step - StepIndex(info.recommended);
+    request.scaleRel = StepIndex(percent) - StepIndex(info.recommended);
 
     LONG result = DisplayConfigSetDeviceInfo(&request.header);
     if (result != ERROR_SUCCESS) {
         return Fail(error, L"Could not set the scale of display %d to %d%% (error %ld).",
             display->number, percent, result);
     }
+    if (!DisplayGetScale(display, &info, error))
+        return FALSE;
+    if (info.current != percent)
+        return Fail(error, L"Windows did not apply %d%% scaling to display %d.", percent, display->number);
     return TRUE;
+}
+
+static BOOL MatchesMode(DisplayMode actual, DisplayMode requested)
+{
+    return actual.width == requested.width && actual.height == requested.height
+        && (requested.frequency == 0 || actual.frequency == requested.frequency);
+}
+
+// Restore the live mode, even if it was temporary or no longer appears in the mode list.
+// Only fall back to the saved mode if the driver cannot restore the picture.
+static BOOL Restore(const Display *display, DEVMODEW *previous, int scale, WCHAR *error)
+{
+    WCHAR detail[DISPLAY_ERROR_LENGTH];
+    BOOL fallback = FALSE;
+    if (previous != NULL) {
+        LONG result = ChangeDisplaySettingsExW(display->deviceName, previous, NULL, 0, NULL);
+        if (result != DISP_CHANGE_SUCCESSFUL) {
+            if (ChangeDisplaySettingsExW(display->deviceName, NULL, NULL, 0, NULL) != DISP_CHANGE_SUCCESSFUL)
+                return Fail(error, L"Windows could not restore either the previous or the saved display mode.");
+            fallback = TRUE;
+        }
+    }
+    BOOL scaleOk = scale == 0 || SetScale(display, scale, detail);
+    if (fallback)
+        return Fail(error, scaleOk ? L"Could not restore the previous mode. Windows loaded its saved mode instead."
+            : L"Windows loaded its saved mode instead. Could not restore the previous scale.");
+    if (!scaleOk)
+        return Fail(error, L"Could not restore the previous scale. %ls", detail);
+    return TRUE;
+}
+
+BOOL DisplayApply(const Display *display, DisplayMode *mode, int scale,
+    HWND owner, DisplayConfirm confirm, WCHAR *error)
+{
+    BOOL requestMode = mode->width != 0 || mode->frequency != 0;
+    DisplayMode target = *mode;
+    DisplayMode active;
+    DEVMODEW previous;
+    ScaleInfo before = { 0 };
+    WCHAR detail[DISPLAY_ERROR_LENGTH];
+    BOOL cancelled = FALSE;
+
+    if (scale != 0 && !ValidateScale(scale, error))
+        return FALSE;
+    if (!ReadMode(display, &previous, &active, error))
+        return FALSE;
+    if (target.width == 0) {
+        target.width = active.width;
+        target.height = active.height;
+    }
+    BOOL preview = !MatchesMode(active, target);
+    // A resolution change can also change the scale without an explicit DPI request.
+    // Mode-only operations must still work when Windows has no scaling support.
+    if (scale != 0) {
+        if (!DisplayGetScale(display, &before, error))
+            return FALSE;
+    } else if (preview) {
+        DisplayGetScale(display, &before, detail);
+    }
+
+    if (preview) {
+        if (!PreviewMode(display, target.width, target.height, target.frequency, error))
+            return FALSE;
+        if (!DisplayGetCurrentMode(display, &active, error))
+            goto revert;
+        if (!MatchesMode(active, target)) {
+            Fail(error, L"Windows did not apply the requested display mode.");
+            goto revert;
+        }
+
+        if (confirm != NULL) {
+            ScaleInfo available;
+            BOOL canScale = before.current != 0 && DisplayGetScale(display, &available, detail);
+            if (!canScale && scale != 0) {
+                StringCchCopyW(error, DISPLAY_ERROR_LENGTH, detail);
+                goto revert;
+            }
+            int answer = confirm(owner, canScale ? &available : NULL, &scale);
+            if (answer != IDOK) {
+                cancelled = answer == IDCANCEL;
+                if (!cancelled)
+                    Fail(error, L"Could not start the display confirmation countdown.");
+                goto revert;
+            }
+        }
+    }
+
+    if (scale != 0 && !SetScale(display, scale, error))
+        goto revert;
+
+    // Save only after all requested settings have succeeded. Keep the rate Windows
+    // actually picked when no rate was specified, without a second screen flash.
+    if (requestMode && (preview || confirm == NULL)
+        && !PersistMode(display, active.width, active.height, active.frequency, error))
+        goto revert;
+    *mode = active;
+    return TRUE;
+
+revert:
+    if (!Restore(display, preview ? &previous : NULL, before.current, detail)) {
+        if (cancelled)
+            StringCchCopyW(error, DISPLAY_ERROR_LENGTH, detail);
+        else {
+            StringCchCatW(error, DISPLAY_ERROR_LENGTH, L" ");
+            StringCchCatW(error, DISPLAY_ERROR_LENGTH, detail);
+        }
+        return FALSE;
+    }
+    return cancelled;
 }

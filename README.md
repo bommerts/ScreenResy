@@ -8,7 +8,7 @@ ScreenResy is a lightweight native program written in pure C (~180 KB portable e
 
 - **One step.** Set resolution, refresh rate and scale together in one command, so a shortcut or a hotkey can switch your whole setup.
 - **Only what your display can do.** The window lists the modes and scales your display supports, and the command line refuses anything else and says why.
-- **No blank screens.** After a mode change the window asks whether to keep it, and puts the old settings back by itself if you don't answer.
+- **Automatic recovery.** After a mode change the window asks whether to keep it and restores the previous settings if you don't answer.
 - **Any display.** Works on the primary display or any other one you pick.
 - **Made for scripts.** Plain text output and exit codes a script can check.
 
@@ -29,16 +29,16 @@ Put each line in a shortcut and switching is one click or one hotkey.
 
 Get the [latest release](https://github.com/bommerts/ScreenResy/releases/latest) in either format:
 
-- **Portable (`ScreenResy.exe` or `ScreenResy-3.0.0-win-x64.zip`):** Nothing to install. Put it anywhere and run it.
-- **Installer (`ScreenResy-3.0.0-Setup.exe`):** Standard Windows setup with Start Menu shortcut, optional Desktop shortcut, optional `PATH` registration for running `ScreenResy` from any terminal, and clean uninstall.
+- The portable download includes `ScreenResy.exe` on its own or in `ScreenResy-3.0.1-win-x64.zip`. Put it anywhere and run it.
+- The Windows installer, `ScreenResy-3.0.1-Setup.exe`, offers Start Menu and desktop shortcuts and optional `PATH` registration for running ScreenResy from a terminal.
 
 Works on Windows 10 and Windows 11 (64-bit).
 
 ## The window
 
-Start `ScreenResy.exe` with no arguments. Pick a display, a resolution, a refresh rate and a scale, then press **Apply**. The lists only show what the selected display supports, and refresh automatically if displays change while the window is open.
+Start `ScreenResy.exe` with no arguments. Pick a display, resolution and refresh rate, then press **Apply**. To change just the scale, select it in the main window and press **Apply**.
 
-After a resolution or refresh rate change, ScreenResy asks whether to keep it. If you don't answer within 15 seconds it puts the previous settings back, so picking a mode your monitor can't show never leaves you with a blank screen. Confirming saves the mode without a second screen flash.
+When you change resolution, the scale list moves to the confirmation window so it can show the choices Windows supports at the new resolution. Select your scale and press **Keep changes** within 15 seconds. Press **Revert**, press Esc or let the countdown expire to restore the previous settings.
 
 ## The command line
 
@@ -67,13 +67,13 @@ ScreenResy -d 150%
 ScreenResy --list -m 1
 ```
 
-Changes made from the command line are saved, so they survive a restart. Nothing is changed if the display doesn't support what you asked for; ScreenResy says why and sets an exit code a script can check:
+ScreenResy saves the display mode after all requested changes succeed. If a step fails, it tries to restore the previous settings and reports any recovery failure. If Windows cannot identify the primary display, use `--list` and specify the display with `-m`.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Success |
 | 1 | Invalid arguments |
-| 2 | Windows refused the change |
+| 2 | Display detection or a settings change failed |
 
 ## Good to know
 
@@ -83,6 +83,16 @@ Changes made from the command line are saved, so they survive a restart. Nothing
 - In a terminal, `ScreenResy` with no arguments opens the window and the terminal waits until you close it.
 
 ## What's new
+
+### 3.0.1
+
+- Fix: A failed command no longer saves a new resolution before the scale change succeeds.
+- Fix: Revert restores the settings that were active before the change, including temporary settings.
+- Fix: A failed countdown now triggers an immediate revert.
+- Fix: The confirmation window shows scale choices for the new resolution.
+- Fix: ScreenResy asks you to select a display when it cannot identify the primary one.
+- Fix: Uninstall leaves existing PATH entries alone.
+- Fix: Release builds preserve unrelated files in the output folder.
 
 ### 3.0.0
 
@@ -136,7 +146,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 | `src/ScreenResy.rc` | Dialog layouts, icon, version information and the manifest. |
 | `src/ScreenResy.ico` | Multi-resolution application icon. |
 | `src/version.h` | The version number. |
-| `tests/test_screenresy.c` | Unit tests for parsing and display helpers. |
+| `tests/test_screenresy.c` and `tests/fake_windows.h` | Tests for parsing, simulated monitors, rollback and hidden dialog controls. |
 | `installer/ScreenResy.iss` | Inno Setup 6 Windows installer script. |
 | `scripts/build-release.ps1` | Builds and packages the portable exe, zip and installer. |
 

@@ -36,12 +36,19 @@ if(BUILD_TESTING)
         tests/test_screenresy.c
         src/commandline.c
         src/display.c
+        src/window.c
+        src/ScreenResy.rc
     )
-    target_include_directories(ScreenResyTests PRIVATE src)
+    target_include_directories(ScreenResyTests PRIVATE src tests)
     target_compile_definitions(ScreenResyTests PRIVATE UNICODE _UNICODE)
-    target_link_libraries(ScreenResyTests PRIVATE user32 gdi32)
+    target_link_libraries(ScreenResyTests PRIVATE user32 gdi32 shell32 comctl32)
+    # Redirect Windows display calls in every test translation unit. The tests
+    # use hidden dialogs and never read or change the computer's display modes.
     if(MSVC)
-        target_compile_options(ScreenResyTests PRIVATE /W4 /WX)
+        target_compile_options(ScreenResyTests PRIVATE /W4 /WX $<$<COMPILE_LANGUAGE:C>:/FIfake_windows.h>)
+        target_link_options(ScreenResyTests PRIVATE /MANIFEST:NO)
+    else()
+        target_compile_options(ScreenResyTests PRIVATE $<$<COMPILE_LANGUAGE:C>:-includefake_windows.h>)
     endif()
     add_test(NAME ScreenResyTests COMMAND ScreenResyTests)
 endif()

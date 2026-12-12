@@ -17,6 +17,9 @@ static int g_displayCount;
 // The modes of the selected display.
 static DisplayMode *g_modes;
 static int g_modeCount;
+static DisplayMode g_current;
+static ScaleInfo g_scale;
+static int g_preferredScale;
 
 // Guards against WM_DISPLAYCHANGE reloading state mid-Apply.
 static BOOL g_applying;
@@ -58,7 +61,7 @@ static BOOL ComboSelected(HWND combo, LPARAM *data)
     if (index == CB_ERR)
         return FALSE;
     *data = SendMessageW(combo, CB_GETITEMDATA, (WPARAM)index, 0);
-    return TRUE;
+    return *data != CB_ERR;
 }
 
 static void UpdateApplyEnabled(HWND dialog)
@@ -166,6 +169,40 @@ static void LoadRefreshRates(HWND dialog, int preferred)
     UpdateApplyEnabled(dialog);
 }
 
+static void LoadScaleChoices(HWND combo, const ScaleInfo *info, int preferred)
+{
+    SendMessageW(combo, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    if (info != NULL) {
+        for (int i = 0; i < ScaleStepCount && ScaleSteps[i] <= info->maximum; i++) {
+            WCHAR text[64];
+            StringCchPrintfW(text, ARRAYSIZE(text),
+                ScaleSteps[i] == info->recommended ? L"%d%% (recommended)" : L"%d%%", ScaleSteps[i]);
+            ComboAdd(combo, text, ScaleSteps[i]);
+        }
+        if (!ComboSelect(combo, preferred))
+            ComboSelect(combo, info->current);
+    }
+    SendMessageW(combo, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(combo, NULL, TRUE);
+    EnableWindow(combo, info != NULL);
+}
+
+// Windows reports limits only for the active resolution. Offer the new list
+// during the preview instead of showing limits from the old resolution.
+static void UpdateScaleChoices(HWND dialog)
+{
+    HWND combo = GetDlgItem(dialog, IDC_SCALE);
+    LPARAM resolution;
+    BOOL same = ComboSelected(GetDlgItem(dialog, IDC_RESOLUTION), &resolution)
+        && resolution == MAKELPARAM(g_current.width, g_current.height);
+    LoadScaleChoices(combo, same && g_scale.current != 0 ? &g_scale : NULL, g_preferredScale);
+    if (!same && g_scale.current != 0) {
+        ComboAdd(combo, L"Choose after Apply", 0);
+        ComboSelect(combo, 0);
+    }
+}
+
 // Shows what the selected display supports, with its current settings selected.
 static void LoadSettings(HWND dialog)
 {
@@ -173,8 +210,6 @@ static void LoadSettings(HWND dialog)
     HWND refresh = GetDlgItem(dialog, IDC_REFRESH);
     HWND scale = GetDlgItem(dialog, IDC_SCALE);
     LPARAM index;
-    DisplayMode current;
-    ScaleInfo scaleInfo;
     WCHAR error[DISPLAY_ERROR_LENGTH];
     WCHAR summary[128];
     WCHAR text[64];
@@ -182,6 +217,9 @@ static void LoadSettings(HWND dialog)
     SendMessageW(resolution, CB_RESETCONTENT, 0, 0);
     SendMessageW(refresh, CB_RESETCONTENT, 0, 0);
     SendMessageW(scale, CB_RESETCONTENT, 0, 0);
+    EnableWindow(scale, FALSE);
+    g_preferredScale = 0;
+    ZeroMemory(&g_scale, sizeof g_scale);
     SetDlgItemTextW(dialog, IDC_CURRENT, L"");
     EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
     free(g_modes);
@@ -192,7 +230,7 @@ static void LoadSettings(HWND dialog)
         return;
     const Display *display = &g_displays[index];
 
-    if (!DisplayGetCurrentMode(display, &current, error) || !DisplayGetModes(display, &g_modes, &g_modeCount, error)) {
+    if (!DisplayGetCurrentMode(display, &g_current, error) || !DisplayGetModes(display, &g_modes, &g_modeCount, error)) {
         ShowError(dialog, error);
         return;
     }
@@ -206,30 +244,21 @@ static void LoadSettings(HWND dialog)
             ComboAdd(resolution, text, MAKELPARAM(g_modes[i].width, g_modes[i].height));
         }
     }
-    ComboSelect(resolution, MAKELPARAM(current.width, current.height));
+    ComboSelect(resolution, MAKELPARAM(g_current.width, g_current.height));
     SendMessageW(resolution, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(resolution, NULL, TRUE);
 
-    LoadRefreshRates(dialog, current.frequency);
+    LoadRefreshRates(dialog, g_current.frequency);
 
     StringCchPrintfW(summary, ARRAYSIZE(summary), L"Current:  %d \x00D7 %d,  %d Hz",
-        current.width, current.height, current.frequency);
+        g_current.width, g_current.height, g_current.frequency);
 
     // Scale comes from an undocumented part of Windows, so the rest must work without it.
-    SendMessageW(scale, WM_SETREDRAW, FALSE, 0);
-    if (DisplayGetScale(display, &scaleInfo, error)) {
-        for (int i = 0; i < ScaleStepCount && ScaleSteps[i] <= scaleInfo.maximum; i++) {
-            StringCchPrintfW(text, ARRAYSIZE(text),
-                ScaleSteps[i] == scaleInfo.recommended ? L"%d%% (recommended)" : L"%d%%", ScaleSteps[i]);
-            ComboAdd(scale, text, ScaleSteps[i]);
-        }
-        ComboSelect(scale, scaleInfo.current);
-        StringCchPrintfW(text, ARRAYSIZE(text), L",  %d%%", scaleInfo.current);
+    if (DisplayGetScale(display, &g_scale, error)) {
+        StringCchPrintfW(text, ARRAYSIZE(text), L",  %d%%", g_scale.current);
         StringCchCatW(summary, ARRAYSIZE(summary), text);
     }
-    SendMessageW(scale, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(scale, NULL, TRUE);
-    EnableWindow(scale, SendMessageW(scale, CB_GETCOUNT, 0, 0) > 0);
+    UpdateScaleChoices(dialog);
 
     SetDlgItemTextW(dialog, IDC_CURRENT, summary);
     UpdateApplyEnabled(dialog);
@@ -241,8 +270,7 @@ static void LoadDisplays(HWND dialog, const WCHAR *deviceName)
 {
     HWND combo = GetDlgItem(dialog, IDC_DISPLAY);
     WCHAR error[DISPLAY_ERROR_LENGTH];
-    int selected = 0;
-    BOOL found = FALSE;
+    int selected = -1;
 
     SendMessageW(combo, WM_SETREDRAW, FALSE, 0);
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
@@ -257,20 +285,23 @@ static void LoadDisplays(HWND dialog, const WCHAR *deviceName)
             g_displays[i].isPrimary ? L" (primary)" : L"");
         ComboAdd(combo, text, i);
 
-        if (deviceName != NULL && wcscmp(g_displays[i].deviceName, deviceName) == 0) {
+        if (deviceName != NULL && wcscmp(g_displays[i].deviceName, deviceName) == 0)
             selected = i;
-            found = TRUE;
-        } else if (!found && g_displays[i].isPrimary) {
-            selected = i;
-        }
     }
-    if (g_displayCount > 0)
+    if (selected < 0) {
+        const Display *primary = DisplayFind(g_displays, g_displayCount, 0);
+        if (primary != NULL)
+            selected = (int)(primary - g_displays);
+    }
+    if (selected >= 0)
         ComboSelect(combo, selected);
 
     SendMessageW(combo, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(combo, NULL, TRUE);
 
     LoadSettings(dialog);
+    if (selected < 0 && g_displayCount > 0)
+        SetDlgItemTextW(dialog, IDC_CURRENT, L"Select a display to continue.");
 }
 
 static void UpdateCountdown(HWND dialog, int secondsLeft)
@@ -281,37 +312,51 @@ static void UpdateCountdown(HWND dialog, int secondsLeft)
     SetDlgItemTextW(dialog, IDC_COUNTDOWN, text);
 }
 
-// Asks whether to keep a new display mode and answers "no" by itself after a few seconds, so a
-// mode the monitor cannot show never leaves the user stuck with a blank screen.
-// Ends with IDOK to keep and IDCANCEL to revert.
+typedef struct KeepState {
+    const ScaleInfo *available;
+    int scale;
+    ULONGLONG deadline;
+} KeepState;
+
 static INT_PTR CALLBACK KeepProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    UNREFERENCED_PARAMETER(lParam);
+    KeepState *state = (KeepState *)GetWindowLongPtrW(dialog, DWLP_USER);
 
     switch (message) {
     case WM_INITDIALOG:
-        SetWindowLongPtrW(dialog, DWLP_USER, KEEP_TIMEOUT_SECONDS);
+        state = (KeepState *)lParam;
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        state->deadline = GetTickCount64() + KEEP_TIMEOUT_SECONDS * 1000;
+        if (SetTimer(dialog, KEEP_TIMER, 1000, NULL) == 0) {
+            EndDialog(dialog, -1);
+            return TRUE;
+        }
         UpdateCountdown(dialog, KEEP_TIMEOUT_SECONDS);
+        LoadScaleChoices(GetDlgItem(dialog, IDC_SCALE), state->available, state->scale);
         CenterOnParentMonitor(dialog);
-        SetTimer(dialog, KEEP_TIMER, 1000, NULL);
         return TRUE;
 
     case WM_TIMER: {
-        int secondsLeft = (int)GetWindowLongPtrW(dialog, DWLP_USER) - 1;
-        SetWindowLongPtrW(dialog, DWLP_USER, secondsLeft);
-        if (secondsLeft <= 0) {
-            KillTimer(dialog, KEEP_TIMER);
+        if (wParam != KEEP_TIMER || state == NULL)
+            break;
+        ULONGLONG now = GetTickCount64();
+        if (now >= state->deadline)
             EndDialog(dialog, IDCANCEL);
-        } else {
-            UpdateCountdown(dialog, secondsLeft);
-        }
+        else
+            UpdateCountdown(dialog, (int)((state->deadline - now + 999) / 1000));
         return TRUE;
     }
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
-            KillTimer(dialog, KEEP_TIMER);
-            EndDialog(dialog, LOWORD(wParam));
+        if (LOWORD(wParam) == IDCANCEL) {
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        }
+        if (LOWORD(wParam) == IDOK && state != NULL) {
+            LPARAM scale = 0;
+            ComboSelected(GetDlgItem(dialog, IDC_SCALE), &scale);
+            state->scale = (int)scale;
+            EndDialog(dialog, GetTickCount64() < state->deadline ? IDOK : IDCANCEL);
             return TRUE;
         }
         break;
@@ -323,55 +368,14 @@ static INT_PTR CALLBACK KeepProc(HWND dialog, UINT message, WPARAM wParam, LPARA
     return FALSE;
 }
 
-// Applies `mode` and, unless it is 0, `scale` to the display. Returns TRUE when everything asked
-// for was done, and also when the user chose to revert.
-static BOOL ApplySettings(HWND dialog, const Display *display, DisplayMode mode, int scale, WCHAR *error)
+static int ConfirmMode(HWND owner, const ScaleInfo *available, int *scale)
 {
-    DisplayMode previousMode;
-    ScaleInfo previousScale = { 0 };
-
-    if (!DisplayGetCurrentMode(display, &previousMode, error))
-        return FALSE;
-    if (scale != 0 && !DisplayGetScale(display, &previousScale, error))
-        return FALSE;
-
-    BOOL changeMode = mode.width != previousMode.width || mode.height != previousMode.height
-        || mode.frequency != previousMode.frequency;
-    BOOL changeScale = scale != 0 && scale != previousScale.current;
-
-    if (!changeMode)
-        return changeScale ? DisplaySetScale(display, scale, error) : TRUE;
-
-    // The new mode is applied without being saved. If the monitor can't show it, nobody can
-    // confirm it, and restoring the saved mode puts the picture back.
-    if (!DisplaySetMode(display, mode.width, mode.height, mode.frequency, FALSE, error))
-        return FALSE;
-
-    BOOL ok = TRUE;
-    BOOL scaleChanged = FALSE;
-    BOOL keep = FALSE;
-
-    if (changeScale) {
-        ok = DisplaySetScale(display, scale, error);
-        scaleChanged = ok;
-    }
-    if (ok) {
-        keep = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_KEEP), dialog, KeepProc, 0) == IDOK;
-        if (keep)
-            ok = DisplayPersistMode(display, mode.width, mode.height, mode.frequency, error);
-    }
-
-    if (!keep) {
-        WCHAR revertError[DISPLAY_ERROR_LENGTH];
-        BOOL reverted = DisplayRestoreSavedMode(display, revertError);
-        if (reverted && scaleChanged)
-            reverted = DisplaySetScale(display, previousScale.current, revertError);
-        if (!reverted && ok) {
-            StringCchCopyW(error, DISPLAY_ERROR_LENGTH, revertError);
-            ok = FALSE;
-        }
-    }
-    return ok;
+    KeepState state = { available, *scale, 0 };
+    INT_PTR answer = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_KEEP),
+        owner, KeepProc, (LPARAM)&state);
+    if (answer == IDOK)
+        *scale = state.scale;
+    return (int)answer;
 }
 
 static void Apply(HWND dialog)
@@ -379,7 +383,6 @@ static void Apply(HWND dialog)
     LPARAM index;
     LPARAM resolution;
     LPARAM refresh;
-    LPARAM scale = 0;
     WCHAR error[DISPLAY_ERROR_LENGTH] = L"";
     WCHAR deviceName[CCHDEVICENAME];
 
@@ -387,14 +390,13 @@ static void Apply(HWND dialog)
         || !ComboSelected(GetDlgItem(dialog, IDC_RESOLUTION), &resolution)
         || !ComboSelected(GetDlgItem(dialog, IDC_REFRESH), &refresh))
         return;
-    ComboSelected(GetDlgItem(dialog, IDC_SCALE), &scale); // stays 0 when scale is not available
 
     const Display *display = &g_displays[index];
     StringCchCopyW(deviceName, ARRAYSIZE(deviceName), display->deviceName);
     DisplayMode mode = { LOWORD(resolution), HIWORD(resolution), (int)refresh };
 
     g_applying = TRUE;
-    BOOL ok = ApplySettings(dialog, display, mode, (int)scale, error);
+    BOOL ok = DisplayApply(display, &mode, g_preferredScale, dialog, ConfirmMode, error);
     g_applying = FALSE;
 
     if (!ok)
@@ -452,6 +454,15 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wParam, LPARA
                 LPARAM refresh = 0;
                 ComboSelected(GetDlgItem(dialog, IDC_REFRESH), &refresh);
                 LoadRefreshRates(dialog, (int)refresh);
+                UpdateScaleChoices(dialog);
+            }
+            return TRUE;
+
+        case IDC_SCALE:
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                LPARAM selected;
+                if (ComboSelected(GetDlgItem(dialog, IDC_SCALE), &selected))
+                    g_preferredScale = (int)selected;
             }
             return TRUE;
 

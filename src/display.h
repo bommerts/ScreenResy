@@ -38,26 +38,25 @@ extern const int ScaleStepCount;
 // Fills `displays` (room for DISPLAY_MAX) with the active displays, ordered by number.
 BOOL DisplayGetAll(Display *displays, int *count, WCHAR *error);
 
+// Returns the unique matching display, or NULL. Zero requests the primary display.
+const Display *DisplayFind(const Display *displays, int count, int number);
+
 BOOL DisplayGetCurrentMode(const Display *display, DisplayMode *mode, WCHAR *error);
 
 // The modes the display reports for its current orientation, largest first, without duplicates.
 // The caller frees `*modes`.
 BOOL DisplayGetModes(const Display *display, DisplayMode **modes, int *count, WCHAR *error);
 
-// Changes the resolution and, unless `frequency` is 0, the refresh rate. With a frequency of 0
-// Windows picks one. With `persist` the mode is saved and survives a restart; without it the
-// mode lasts until DisplayRestoreSavedMode or sign-out.
-BOOL DisplaySetMode(const Display *display, int width, int height, int frequency, BOOL persist, WCHAR *error);
+// Called with the temporary mode active. The dialog can choose a supported scale
+// and return IDOK, IDCANCEL to revert, or -1 if confirmation is unavailable.
+typedef int (*DisplayConfirm)(HWND owner, const ScaleInfo *available, int *scale);
 
-// Saves the mode to the registry without resetting the display hardware, avoiding a second
-// screen flicker after a temporary DisplaySetMode is confirmed.
-BOOL DisplayPersistMode(const Display *display, int width, int height, int frequency, WCHAR *error);
-
-// Returns to the saved mode, undoing a DisplaySetMode made without `persist`.
-BOOL DisplayRestoreSavedMode(const Display *display, WCHAR *error);
+// Zero fields are omitted. A successful change returns the actual mode in *mode.
+// The command line passes NULL for confirm. Cancelling a preview is also a success.
+BOOL DisplayApply(const Display *display, DisplayMode *mode, int scale,
+    HWND owner, DisplayConfirm confirm, WCHAR *error);
 
 BOOL DisplayGetScale(const Display *display, ScaleInfo *scale, WCHAR *error);
-BOOL DisplaySetScale(const Display *display, int percent, WCHAR *error);
 
 // Whether `percent` is one of ScaleSteps.
 BOOL DisplayIsScaleStep(int percent);

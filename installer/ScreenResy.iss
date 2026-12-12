@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.0.1"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\build\Release"
@@ -65,6 +65,8 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 const
   EnvKeyUser = 'Environment';
   EnvKeyMachine = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  OwnerKey = 'Software\ScreenResy';
+  OwnerValue = 'InstallerPathEntry';
 
 function EnvRootKey: Integer;
 begin
@@ -89,86 +91,88 @@ begin
     Delete(Result, Length(Result), 1);
 end;
 
+{ Locate a whole entry. Preserve the rest of PATH exactly, including empty entries. }
+function FindEntry(const Paths, Target: String; var Start, Count: Integer): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  Start := 1;
+  for I := 1 to Length(Paths) + 1 do
+  begin
+    if (I > Length(Paths)) or (Paths[I] = ';') then
+    begin
+      Count := I - Start;
+      if CompareText(NormalizeDir(Copy(Paths, Start, Count)), Target) = 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+      Start := I + 1;
+    end;
+  end;
+end;
+
 procedure AddToPath(const Dir: String);
 var
-  Paths, Remaining, Entry, Target: String;
-  SepPos: Integer;
+  Paths, Target, Original: String;
+  Start, Count: Integer;
 begin
   Target := NormalizeDir(Dir);
-  if Target = '' then
+  if (Target = '') or (Pos(';', Target) > 0) then
     Exit;
 
-  if not RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', Paths) then
-    Paths := '';
-
-  Remaining := Paths;
-  while Remaining <> '' do
+  Paths := '';
+  if RegValueExists(EnvRootKey, EnvSubKey, 'Path') and
+     not RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', Paths) then
   begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-
-    if CompareText(NormalizeDir(Entry), Target) = 0 then
-      Exit;
+    Log('Could not read PATH. Leaving it unchanged.');
+    Exit;
   end;
+  { A repair must keep an existing ownership record, but never claim a user entry. }
+  if FindEntry(Paths, Target, Start, Count) then
+    Exit;
 
+  Original := Paths;
   if (Paths <> '') and (Paths[Length(Paths)] <> ';') then
     Paths := Paths + ';';
-  Paths := Paths + Target;
-
-  RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', Paths);
+  if not RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', Paths + Target) then
+  begin
+    Log('Could not add ScreenResy to PATH.');
+    Exit;
+  end;
+  if not RegWriteStringValue(EnvRootKey, OwnerKey, OwnerValue, Target) then
+  begin
+    Log('Could not record the PATH entry. Restoring the original PATH.');
+    RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', Original);
+  end;
 end;
 
 procedure RemoveFromPath(const Dir: String);
 var
-  Paths, Remaining, Entry, NewPaths, Target: String;
-  SepPos: Integer;
-  Changed: Boolean;
+  Paths, Owned: String;
+  Start, Count: Integer;
 begin
-  Target := NormalizeDir(Dir);
-  if Target = '' then
+  if not RegQueryStringValue(EnvRootKey, OwnerKey, OwnerValue, Owned) or
+     (Owned = '') or (CompareText(Owned, NormalizeDir(Dir)) <> 0) then
     Exit;
 
-  if not RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', Paths) then
-    Exit;
-
-  NewPaths := '';
-  Changed := False;
-  Remaining := Paths;
-  while Remaining <> '' do
+  if RegQueryStringValue(EnvRootKey, EnvSubKey, 'Path', Paths) and
+     FindEntry(Paths, Owned, Start, Count) then
   begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
+    if Start > 1 then
     begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
+      Start := Start - 1;
+      Count := Count + 1;
     end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-
-    if CompareText(NormalizeDir(Entry), Target) = 0 then
-      Changed := True
-    else if Trim(Entry) <> '' then
-    begin
-      if NewPaths <> '' then
-        NewPaths := NewPaths + ';';
-      NewPaths := NewPaths + Entry;
-    end;
+    else if Count < Length(Paths) then
+      Count := Count + 1;
+    Delete(Paths, Start, Count);
+    if not RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', Paths) then
+      Log('Could not remove ScreenResy from PATH.');
   end;
-
-  if Changed then
-    RegWriteExpandStringValue(EnvRootKey, EnvSubKey, 'Path', NewPaths);
+  RegDeleteValue(EnvRootKey, OwnerKey, OwnerValue);
+  RegDeleteKeyIfEmpty(EnvRootKey, OwnerKey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
